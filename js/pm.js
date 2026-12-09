@@ -8,6 +8,7 @@
  *   タスク         : WBS（担当・期限・進捗）
  *   品質・リスク   : 品質ゲートのチェックリスト / 不具合 / リスク
  *   メンバー・調整 : 社内外メンバー / 調整事項ログ / 依頼文・定例アジェンダの作成
+ *   見積もり       : 工数・単価・予算との比較 / 変更管理 / 見積書（estimate.js）
  *
  * データはブラウザ（localStorage）に自動保存。JSON の書き出し・読み込みで
  * 社内外のメンバーと同じ計画を共有できる。
@@ -399,8 +400,8 @@ function pmSyncMemberRefs(member) {
   const newLabel = pmMemberLabel(member);
   member._label = newLabel;
   if (!oldLabel || oldLabel === newLabel) return;
-  ['phases', 'milestones', 'specs', 'tasks', 'quality', 'defects', 'risks', 'coord'].forEach(list => {
-    pmState[list].forEach(r => {
+  ['phases', 'milestones', 'specs', 'tasks', 'quality', 'defects', 'risks', 'coord', 'estimate'].forEach(list => {
+    (pmState[list] || []).forEach(r => {
       if (r.owner === oldLabel)    r.owner = newLabel;
       if (r.assignee === oldLabel) r.assignee = newLabel;
     });
@@ -451,7 +452,9 @@ function pmCell(list, row, c) {
     case 'date':
       return `<input type="date" class="pm-input" value="${pmEsc(v)}" ${data} data-rerender="1">`;
     case 'number':
-      return `<input type="number" min="0" max="100" step="10" class="pm-input pm-input--num" value="${pmEsc(v)}" ${data} data-rerender="1">`;
+      return `<input type="number" min="0" max="${c.max || 100}" step="${c.step || 10}" class="pm-input pm-input--num" value="${pmEsc(v)}" ${data} data-max="${c.max || 100}" data-rerender="1">`;
+    case 'calc':
+      return `<span class="pm-calc">${c.calc(row)}</span>`;
     case 'check':
       return `<input type="checkbox" class="pm-check" ${v ? 'checked' : ''} ${data} data-rerender="1">`;
     case 'select': {
@@ -471,10 +474,10 @@ function pmCell(list, row, c) {
 }
 
 function pmBadgeCls(v) {
-  if (['完了', '承認済', '確認済', '解消', '順調'].includes(v)) return 'ok';
+  if (['完了', '承認済', '承認', '確認済', '解消', '順調'].includes(v)) return 'ok';
   if (['進行中', 'レビュー中', '修正中', '対応中', '修正済'].includes(v)) return 'prog';
   if (['差し戻し', '遅延', '致命', '高', '未対応'].includes(v)) return 'bad';
-  if (['重大', '中', '保留', '遅延リスク'].includes(v)) return 'warn';
+  if (['重大', '中', '保留', '遅延リスク', '検討中'].includes(v)) return 'warn';
   return 'idle';
 }
 
@@ -492,6 +495,8 @@ const PM_NEW_ROW = {
   defects:    () => ({ title: '', severity: '軽微', assignee: '', found: pmToday(), status: '未対応' }),
   risks:      () => ({ title: '', impact: '中', likelihood: '中', response: '', owner: '', status: '監視中' }),
   coord:      () => ({ date: pmToday(), type: '依頼', title: '', detail: '', owner: '', due: pmAddDays(pmToday(), 7), status: '未対応' }),
+  estimate:   () => ({ phaseId: (pmState.phases[0] || {}).id || '', title: '新しい作業', owner: '', days: 1, rate: 50000, note: '' }),
+  changes:    () => ({ date: pmToday(), title: '', detail: '', days: 1, rate: 50000, impact: 0, status: '検討中' }),
 };
 
 function pmAddRow(list) {
@@ -509,13 +514,21 @@ function pmDeleteRow(list, id) {
 /** 入力の変更をデータに反映する（モーダル本体へのイベント委譲） */
 function pmOnFieldEvent(e) {
   const el = e.target;
+  // 見積もりの条件（予備費・消費税・予算など）
+  if (el.dataset && el.dataset.estmeta) {
+    const k = el.dataset.estmeta;
+    pmState.estMeta[k] = el.type === 'number' ? Math.max(0, Number(el.value) || 0) : el.value;
+    pmTouch();
+    if (e.type === 'change') renderPM();
+    return;
+  }
   if (!el.dataset || !el.dataset.list) return;
   const row = pmState[el.dataset.list].find(r => r.id === el.dataset.id);
   if (!row) return;
   const key = el.dataset.key;
 
   if (el.type === 'checkbox')      row[key] = el.checked;
-  else if (el.type === 'number')   row[key] = Math.max(0, Math.min(100, Number(el.value) || 0));
+  else if (el.type === 'number')   row[key] = Math.max(0, Math.min(Number(el.dataset.max) || 100, Number(el.value) || 0));
   else                             row[key] = el.value;
 
   // 進捗と状態の整合
@@ -526,6 +539,8 @@ function pmOnFieldEvent(e) {
     }
     if (key === 'status' && row.status === '完了') row.progress = 100;
   }
+  // 変更を「承認」にしたら調整事項ログに残す
+  if (el.dataset.list === 'changes' && key === 'status' && e.type === 'change') estOnChangeStatus(row);
   // メンバーの氏名・役割を変えたら、担当者欄の表記も追従させる
   if (el.dataset.list === 'members' && e.type === 'change') pmSyncMemberRefs(row);
 
@@ -540,9 +555,11 @@ function pmOnFieldEvent(e) {
    ============================================================ */
 function renderPM() {
   const body = document.getElementById('pm-body');
+  if (pmEnsureEstimate(pmState)) pmSave();
   const renderers = {
     dash: renderPMDashboard, roadmap: renderPMRoadmap, spec: renderPMSpecs,
     task: renderPMTasks, quality: renderPMQuality, team: renderPMTeam,
+    est: renderPMEstimate,
   };
   const scroll = body.scrollTop;
   body.innerHTML = renderers[pmTab]();
@@ -588,6 +605,7 @@ function renderPMDashboard() {
     ${kpi('品質ゲート', s.quality.length ? Math.round(qDone / s.quality.length * 100) + '%' : '—', `${qDone} / ${s.quality.length} 確認済`)}
     ${kpi('未解決の不具合', openDef.length, `致命・重大 ${critical}`, critical ? 'bad' : '')}
     ${kpi('完了予定', lastPhase ? pmFmtDate(lastPhase.end) : '—', lastPhase ? `残り ${Math.max(0, pmDiffDays(today, lastPhase.end))} 日` : '')}
+    ${(() => { const et = estTotals(), eb = estBudgetStatus(et); return kpi('見積もり（税込）', estMan(et.finalTotal), eb.label + (et.pending.length ? ` / 検討中の変更 ${et.pending.length}件` : ''), eb.cls === 'idle' ? '' : eb.cls); })()}
   </div>`;
 
   const phaseRows = s.phases.map(p => {
@@ -1023,6 +1041,8 @@ function buildPMMarkdown() {
   md.push(tbl(['リスク', '影響', '可能性', '対策', '担当', '状態'], s.risks.map(r => [r.title, r.impact, r.likelihood, r.response, r.owner, r.status])));
   md.push('## 8. 調整事項ログ');
   md.push(tbl(['起票日', '種別', '件名', '内容', '担当', '期限', '状態'], s.coord.map(c => [c.date, c.type, c.title, c.detail, c.owner, c.due, c.status])));
+  pmEnsureEstimate(s);
+  md.push(buildEstimateMarkdown(tbl));
   return md.join('\n');
 }
 
